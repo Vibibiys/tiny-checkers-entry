@@ -26,7 +26,7 @@ _r = random.Random(1123581321)
 ZK = [_r.getrandbits(64) for _ in range(4 * 32 + 1)]
 QK = [_r.getrandbits(64) for _ in range(41)]
 
-ADV = [0, 3, 6, 10, 15, 21, 28, 0]
+ADV = [0, 2, 4, 7, 11, 16, 22, 0]
 MP = []
 KP = []
 for s in range(32):
@@ -59,12 +59,18 @@ for s in range(32):
 
 KINGV = 175
 MOBW = 3
+PV = [[100 + MP[s] for s in range(32)], [KINGV + KP[s] for s in range(32)],
+      [-(100 + MP[31 - s]) for s in range(32)], [-(KINGV + KP[31 - s]) for s in range(32)]]
+MVV = [100, KINGV, -100, -KINGV]
 MATE = 100000
 B = W = K = 0
 SIDE = 0
 QUIET = 0
 GPLY = 0
 HASH = 0
+SCO = 0
+MAT = 0
+PCNT = 0
 NODES = 0
 BUDGET = 0
 ABORT = False
@@ -136,9 +142,15 @@ def _add(m, taken, mv, cp):
     cp.append(taken)
 
 
+def draw_score():
+    if MAT > 150:
+        return -20 if SIDE == 0 else 20
+    if MAT < -150:
+        return 20 if SIDE == 0 else -20
+    return 0
+
+
 def ev():
-    mat = 0
-    sc = 0
     mob = 0
     occ = B | W
     m = B
@@ -146,48 +158,39 @@ def ev():
         l = m & -m
         s = l.bit_length() - 1
         m ^= l
-        if (K >> s) & 1:
-            mat += KINGV
-            sc += KINGV + KP[s]
-            mob += (SMK[s] & ~occ).bit_count()
-        else:
-            mat += 100
-            sc += 100 + MP[s]
-            mob += (SMB[s] & ~occ).bit_count()
+        mob += ((SMK[s] if (K >> s) & 1 else SMB[s]) & ~occ).bit_count()
     m = W
     while m:
         l = m & -m
         s = l.bit_length() - 1
         m ^= l
-        if (K >> s) & 1:
-            mat -= KINGV
-            sc -= KINGV + KP[31 - s]
-            mob -= (SMK[s] & ~occ).bit_count()
-        else:
-            mat -= 100
-            sc -= 100 + MP[31 - s]
-            mob -= (SMW[s] & ~occ).bit_count()
-    pieces = B.bit_count() + W.bit_count()
-    t = mat * (24 - pieces)
-    sc += (t // 96 if t >= 0 else -((-t) // 96)) + MOBW * mob
+        mob -= ((SMK[s] if (K >> s) & 1 else SMW[s]) & ~occ).bit_count()
+    t = MAT * (24 - PCNT)
+    sc = SCO + (t // 96 if t >= 0 else -((-t) // 96)) + MOBW * mob
     return sc if SIDE == 0 else -sc
 
 
 def make(m, c):
-    global B, W, K, SIDE, QUIET, GPLY, HASH
-    UNDO.append((B, W, K, QUIET, HASH))
+    global B, W, K, SIDE, QUIET, GPLY, HASH, SCO, MAT, PCNT
+    UNDO.append((B, W, K, QUIET, HASH, SCO, MAT, PCNT))
     frm = m & 31
     to = (m >> 5) & 31
     us = SIDE
     wk = (K >> frm) & 1
+    nk = wk or ((m >> 10) & 1)
+    SCO += PV[us * 2 + nk][to] - PV[us * 2 + wk][frm]
+    MAT += MVV[us * 2 + nk] - MVV[us * 2 + wk]
     t = c
     while t:
         l = t & -t
         s = l.bit_length() - 1
         t ^= l
-        HASH ^= ZK[((us ^ 1) * 2 + ((K >> s) & 1)) * 32 + s]
+        ci = (us ^ 1) * 2 + ((K >> s) & 1)
+        HASH ^= ZK[ci * 32 + s]
+        SCO -= PV[ci][s]
+        MAT -= MVV[ci]
+    PCNT -= c.bit_count()
     HASH ^= ZK[(us * 2 + wk) * 32 + frm]
-    nk = wk or ((m >> 10) & 1)
     HASH ^= ZK[(us * 2 + nk) * 32 + to]
     if us == 0:
         B = (B ^ (1 << frm)) | (1 << to)
@@ -207,8 +210,8 @@ def make(m, c):
 
 
 def unmake():
-    global B, W, K, SIDE, QUIET, GPLY, HASH
-    B, W, K, QUIET, HASH = UNDO.pop()
+    global B, W, K, SIDE, QUIET, GPLY, HASH, SCO, MAT, PCNT
+    B, W, K, QUIET, HASH, SCO, MAT, PCNT = UNDO.pop()
     SIDE ^= 1
     GPLY -= 1
 
@@ -220,14 +223,14 @@ def neg(depth, alpha, beta, ply):
         ABORT = True
         return 0
     if QUIET >= 40:
-        return 0
+        return draw_score()
     us = B if SIDE == 0 else W
     them = W if SIDE == 0 else B
     mv, cp = gen(us, them, K, SIDE)
     if not mv:
         return -MATE + ply
     if GPLY >= 400:
-        return 0
+        return draw_score()
     cap = cp[0] != 0
     if ply >= 128 or (depth <= 0 and not cap):
         return ev()
@@ -268,16 +271,17 @@ def neg(depth, alpha, beta, ply):
     alpha0 = alpha
     best = -MATE - 1
     bm, bc = mv[0], cp[0]
+    cd = depth - 1 if len(mv) > 1 else depth
     first = True
     for _, _, m, c in order:
         make(m, c)
         if first:
-            s = -neg(depth - 1, -beta, -alpha, ply + 1)
+            s = -neg(cd, -beta, -alpha, ply + 1)
             first = False
         else:
-            s = -neg(depth - 1, -alpha - 1, -alpha, ply + 1)
+            s = -neg(cd, -alpha - 1, -alpha, ply + 1)
             if not ABORT and alpha < s < beta:
-                s = -neg(depth - 1, -beta, -alpha, ply + 1)
+                s = -neg(cd, -beta, -alpha, ply + 1)
         unmake()
         if ABORT:
             return 0
@@ -298,7 +302,9 @@ def neg(depth, alpha, beta, ply):
         s += ply
     elif s < -MATE + 128:
         s -= ply
-    TT[slot] = (key, depth, 0 if best > alpha0 and best < beta else 1 if best >= beta else 2, s, bm, bc)
+    old = TT[slot]
+    if old is None or old[0] != key or depth >= old[1]:
+        TT[slot] = (key, depth, 0 if best > alpha0 and best < beta else 1 if best >= beta else 2, s, bm, bc)
     return best
 
 
@@ -343,26 +349,28 @@ for s in range(32):
 
 
 def choose(position, gply):
-    global B, W, K, SIDE, QUIET, GPLY, HASH, NODES, BUDGET, ABORT
+    global B, W, K, SIDE, QUIET, GPLY, HASH, NODES, BUDGET, ABORT, SCO, MAT, PCNT
     parts = position.split()
     sqs = parts[0]
     B = W = K = 0
     HASH = 0
+    SCO = 0
+    MAT = 0
+    PCNT = 0
     for i, ch in enumerate(sqs):
-        if ch == "b":
+        if ch == ".":
+            continue
+        ci = "bBwW".index(ch)
+        SCO += PV[ci][i]
+        MAT += MVV[ci]
+        PCNT += 1
+        if ci < 2:
             B |= 1 << i
-            HASH ^= ZK[i]
-        elif ch == "B":
-            B |= 1 << i
-            K |= 1 << i
-            HASH ^= ZK[32 + i]
-        elif ch == "w":
+        else:
             W |= 1 << i
-            HASH ^= ZK[64 + i]
-        elif ch == "W":
-            W |= 1 << i
+        if ci & 1:
             K |= 1 << i
-            HASH ^= ZK[96 + i]
+        HASH ^= ZK[ci * 32 + i]
     SIDE = 0 if parts[1] == "b" else 1
     if SIDE:
         HASH ^= ZK[128]
@@ -375,12 +383,6 @@ def choose(position, gply):
         return "".join(SQN[x] for x in path_of(mv[0] & 31, (mv[0] >> 5) & 31, cp[0]))
     pieces = B.bit_count() + W.bit_count()
     BUDGET = 6000 if pieces > 19 else 7500 if pieces > 13 else 11000 if pieces > 8 else 17000 if pieces > 4 else 24000
-    for i in range(len(TT)):
-        TT[i] = None
-    for kl in KILL:
-        kl[0] = kl[1] = kl[2] = kl[3] = 0
-    for i in range(len(HIST)):
-        HIST[i] = 0
     root = [(m, c, 0) for m, c in zip(mv, cp)]
     best = root[0]
     NODES = 0
