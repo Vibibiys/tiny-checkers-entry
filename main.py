@@ -1,443 +1,2 @@
-# Tiny checkers engine (MIT, see LICENSE): bitboard negamax with a
-# transposition table, killers, history, capture extensions and iterative
-# deepening under a fixed node budget (never a clock, so replays match).
-# Plays through the env at MAKEFUN_ENV_URL: POST /game serves the game in
-# play, POST /move plays a move, exit when the env answers status "done".
-import json
-import os
-import random
-import sys
-from http.client import HTTPConnection
-from urllib.parse import urlparse
-
-ST = [-1] * 128
-JP = [-1] * 128
-for s in range(32):
-    r, f = s >> 2, ((s & 3) << 1) | ((s >> 2) & 1)
-    for d, (dr, df) in enumerate(((1, -1), (1, 1), (-1, -1), (-1, 1))):
-        r1, f1 = r + dr, f + df
-        if 0 <= r1 < 8 and 0 <= f1 < 8:
-            ST[s * 4 + d] = r1 * 4 + (f1 >> 1)
-        r2, f2 = r1 + dr, f1 + df
-        if 0 <= r2 < 8 and 0 <= f2 < 8:
-            JP[s * 4 + d] = r2 * 4 + (f2 >> 1)
-
-_r = random.Random(1123581321)
-ZK = [_r.getrandbits(64) for _ in range(4 * 32 + 1)]
-QK = [_r.getrandbits(64) for _ in range(41)]
-
-ADV = [0, 2, 4, 7, 11, 16, 22, 0]
-MP = []
-KP = []
-for s in range(32):
-    r, f = s >> 2, ((s & 3) << 1) | ((s >> 2) & 1)
-    v = ADV[r]
-    if 2 <= r <= 5 and 2 <= f <= 5:
-        v += 4
-    if f == 0 or f == 7:
-        v -= 2
-    if r == 0:
-        v += 9 if f in (2, 6) else 5 if f == 4 else 0
-    MP.append(v)
-    KP.append(4 * min(f, 7 - f) + 2 * min(r, 7 - r) - 8)
-
-SMB = []
-SMW = []
-SMK = []
-for s in range(32):
-    mb = mw = 0
-    for d in range(4):
-        t = ST[s * 4 + d]
-        if t >= 0:
-            if d < 2:
-                mb |= 1 << t
-            else:
-                mw |= 1 << t
-    SMB.append(mb)
-    SMW.append(mw)
-    SMK.append(mb | mw)
-
-KINGV = 175
-MOBW = 3
-PV = [[100 + MP[s] for s in range(32)], [KINGV + KP[s] for s in range(32)],
-      [-(100 + MP[31 - s]) for s in range(32)], [-(KINGV + KP[31 - s]) for s in range(32)]]
-MVV = [100, KINGV, -100, -KINGV]
-MATE = 100000
-B = W = K = 0
-SIDE = 0
-QUIET = 0
-GPLY = 0
-HASH = 0
-SCO = 0
-MAT = 0
-PCNT = 0
-NODES = 0
-BUDGET = 0
-ABORT = False
-UNDO = []
-TT = [None] * (1 << 18)
-KILL = [[0, 0, 0, 0] for _ in range(130)]
-HIST = [0] * 2048
-
-
-def gen(us, them, kings, side):
-    occ = us | them
-    crown = 0xF0000000 if side == 0 else 15
-    mf = 0 if side == 0 else 2
-    mv = []
-    cp = []
-    pcs = us
-    while pcs:
-        l = pcs & -pcs
-        s = l.bit_length() - 1
-        pcs ^= l
-        king = (kings >> s) & 1
-        _jmp(s, s, king, 0 if king else mf, 3 if king else mf + 1,
-             occ & ~l, them, 0, crown, mv, cp)
-    if mv:
-        return mv, cp
-    pcs = us
-    while pcs:
-        l = pcs & -pcs
-        s = l.bit_length() - 1
-        pcs ^= l
-        king = (kings >> s) & 1
-        for d in range(0 if king else mf, (3 if king else mf + 1) + 1):
-            t = ST[s * 4 + d]
-            if t >= 0 and not (occ >> t) & 1:
-                mv.append(s | t << 5 | ((1 << 10) if not king and (crown >> t) & 1 else 0))
-                cp.append(0)
-    return mv, cp
-
-
-def _jmp(start, s, king, first, last, occ, them, taken, crown, mv, cp):
-    any_j = False
-    for d in range(first, last + 1):
-        land = JP[s * 4 + d]
-        if land < 0 or (occ >> land) & 1:
-            continue
-        mid = ST[s * 4 + d]
-        if not (them >> mid) & 1:
-            continue
-        any_j = True
-        t = taken | (1 << mid)
-        if not king and (crown >> land) & 1:
-            _add(start | land << 5 | (1 << 10), t, mv, cp)
-        else:
-            _jmp(start, land, king, first, last, occ & ~(1 << mid),
-                 them & ~(1 << mid), t, crown, mv, cp)
-    if not any_j and taken:
-        _add(start | s << 5, taken, mv, cp)
-
-
-def _add(m, taken, mv, cp):
-    i = len(mv) - 1
-    while i >= 0:
-        if (mv[i] & 31) != (m & 31):
-            break
-        if mv[i] == m and cp[i] == taken:
-            return
-        i -= 1
-    mv.append(m)
-    cp.append(taken)
-
-
-def draw_score():
-    if MAT > 150:
-        return -20 if SIDE == 0 else 20
-    if MAT < -150:
-        return 20 if SIDE == 0 else -20
-    return 0
-
-
-def ev():
-    mob = 0
-    occ = B | W
-    m = B
-    while m:
-        l = m & -m
-        s = l.bit_length() - 1
-        m ^= l
-        mob += ((SMK[s] if (K >> s) & 1 else SMB[s]) & ~occ).bit_count()
-    m = W
-    while m:
-        l = m & -m
-        s = l.bit_length() - 1
-        m ^= l
-        mob -= ((SMK[s] if (K >> s) & 1 else SMW[s]) & ~occ).bit_count()
-    t = MAT * (24 - PCNT)
-    sc = SCO + (t // 96 if t >= 0 else -((-t) // 96)) + MOBW * mob
-    return sc if SIDE == 0 else -sc
-
-
-def make(m, c):
-    global B, W, K, SIDE, QUIET, GPLY, HASH, SCO, MAT, PCNT
-    UNDO.append((B, W, K, QUIET, HASH, SCO, MAT, PCNT))
-    frm = m & 31
-    to = (m >> 5) & 31
-    us = SIDE
-    wk = (K >> frm) & 1
-    nk = wk or ((m >> 10) & 1)
-    SCO += PV[us * 2 + nk][to] - PV[us * 2 + wk][frm]
-    MAT += MVV[us * 2 + nk] - MVV[us * 2 + wk]
-    t = c
-    while t:
-        l = t & -t
-        s = l.bit_length() - 1
-        t ^= l
-        ci = (us ^ 1) * 2 + ((K >> s) & 1)
-        HASH ^= ZK[ci * 32 + s]
-        SCO -= PV[ci][s]
-        MAT -= MVV[ci]
-    PCNT -= c.bit_count()
-    HASH ^= ZK[(us * 2 + wk) * 32 + frm]
-    HASH ^= ZK[(us * 2 + nk) * 32 + to]
-    if us == 0:
-        B = (B ^ (1 << frm)) | (1 << to)
-        W &= ~c
-    else:
-        W = (W ^ (1 << frm)) | (1 << to)
-        B &= ~c
-    K &= ~c
-    if wk:
-        K ^= (1 << frm) | (1 << to)
-    elif nk:
-        K |= 1 << to
-    QUIET = 0 if c else QUIET + 1
-    SIDE ^= 1
-    HASH ^= ZK[128]
-    GPLY += 1
-
-
-def unmake():
-    global B, W, K, SIDE, QUIET, GPLY, HASH, SCO, MAT, PCNT
-    B, W, K, QUIET, HASH, SCO, MAT, PCNT = UNDO.pop()
-    SIDE ^= 1
-    GPLY -= 1
-
-
-def neg(depth, alpha, beta, ply):
-    global NODES, ABORT
-    NODES += 1
-    if NODES >= BUDGET:
-        ABORT = True
-        return 0
-    if QUIET >= 40:
-        return draw_score()
-    us = B if SIDE == 0 else W
-    them = W if SIDE == 0 else B
-    mv, cp = gen(us, them, K, SIDE)
-    if not mv:
-        return -MATE + ply
-    if GPLY >= 400:
-        return draw_score()
-    cap = cp[0] != 0
-    if ply >= 128 or (depth <= 0 and not cap):
-        return ev()
-    if depth < 0:
-        depth = 0
-    key = HASH ^ QK[QUIET]
-    slot = key & 262143
-    ent = TT[slot]
-    ttm, ttc = -1, 0
-    if ent is not None and ent[0] == key:
-        ttm, ttc = ent[4], ent[5]
-        if ent[1] >= depth:
-            s = ent[3]
-            if s > MATE - 128:
-                s -= ply
-            elif s < -MATE + 128:
-                s += ply
-            if ent[2] == 0 or (ent[2] == 1 and s >= beta) or (ent[2] == 2 and s <= alpha):
-                return s
-    order = []
-    k1 = KILL[ply]
-    for i in range(len(mv)):
-        m, c = mv[i], cp[i]
-        if m == ttm and c == ttc:
-            s = 6000000
-        elif c:
-            s = 5000000 + (c.bit_count() * 4 + (c & K).bit_count()) * 2 + ((m >> 10) & 1)
-        elif (m >> 10) & 1:
-            s = 4000000
-        elif m == k1[0] and c == k1[1]:
-            s = 3000001
-        elif m == k1[2] and c == k1[3]:
-            s = 3000000
-        else:
-            s = min(HIST[SIDE * 1024 + (m & 1023)], 2999999)
-        order.append((-s, i, m, c))
-    order.sort()
-    alpha0 = alpha
-    best = -MATE - 1
-    bm, bc = mv[0], cp[0]
-    cd = depth - 1 if len(mv) > 1 else depth
-    first = True
-    for _, _, m, c in order:
-        make(m, c)
-        if first:
-            s = -neg(cd, -beta, -alpha, ply + 1)
-            first = False
-        else:
-            s = -neg(cd, -alpha - 1, -alpha, ply + 1)
-            if not ABORT and alpha < s < beta:
-                s = -neg(cd, -beta, -alpha, ply + 1)
-        unmake()
-        if ABORT:
-            return 0
-        if s > best:
-            best, bm, bc = s, m, c
-        if s > alpha:
-            alpha = s
-        if alpha >= beta:
-            if c == 0 and not (m >> 10) & 1:
-                if not (k1[0] == m and k1[1] == 0):
-                    k1[2], k1[3] = k1[0], k1[1]
-                    k1[0], k1[1] = m, 0
-                h = SIDE * 1024 + (m & 1023)
-                HIST[h] += depth * depth + 1
-            break
-    s = best
-    if s > MATE - 128:
-        s += ply
-    elif s < -MATE + 128:
-        s -= ply
-    old = TT[slot]
-    if old is None or old[0] != key or depth >= old[1]:
-        TT[slot] = (key, depth, 0 if best > alpha0 and best < beta else 1 if best >= beta else 2, s, bm, bc)
-    return best
-
-
-def path_of(frm, to, caps):
-    if caps == 0:
-        return [frm, to]
-    us = B if SIDE == 0 else W
-    them = W if SIDE == 0 else B
-    king = (K >> frm) & 1
-    occ = (B | W) & ~(1 << frm)
-    crown = 0xF0000000 if SIDE == 0 else 15
-    mf = 0 if SIDE == 0 else 2
-    path = [frm]
-
-    def dfs(s, rem, occ, them):
-        if rem == 0:
-            return s == to
-        for d in range(0 if king else mf, (3 if king else mf + 1) + 1):
-            land = JP[s * 4 + d]
-            if land < 0 or (occ >> land) & 1:
-                continue
-            mid = ST[s * 4 + d]
-            if not (rem >> mid) & 1:
-                continue
-            path.append(land)
-            if not king and (crown >> land) & 1:
-                if rem == (1 << mid) and land == to:
-                    return True
-            elif dfs(land, rem & ~(1 << mid), occ & ~(1 << mid), them & ~(1 << mid)):
-                return True
-            path.pop()
-        return False
-
-    dfs(frm, caps, occ, them)
-    return path
-
-
-SQN = []
-for s in range(32):
-    r, f = s >> 2, ((s & 3) << 1) | ((s >> 2) & 1)
-    SQN.append("abcdefgh"[f] + str(r + 1))
-
-
-def choose(position, gply):
-    global B, W, K, SIDE, QUIET, GPLY, HASH, NODES, BUDGET, ABORT, SCO, MAT, PCNT
-    parts = position.split()
-    sqs = parts[0]
-    B = W = K = 0
-    HASH = 0
-    SCO = 0
-    MAT = 0
-    PCNT = 0
-    for i, ch in enumerate(sqs):
-        if ch == ".":
-            continue
-        ci = "bBwW".index(ch)
-        SCO += PV[ci][i]
-        MAT += MVV[ci]
-        PCNT += 1
-        if ci < 2:
-            B |= 1 << i
-        else:
-            W |= 1 << i
-        if ci & 1:
-            K |= 1 << i
-        HASH ^= ZK[ci * 32 + i]
-    SIDE = 0 if parts[1] == "b" else 1
-    if SIDE:
-        HASH ^= ZK[128]
-    QUIET = int(parts[2])
-    GPLY = gply
-    us = B if SIDE == 0 else W
-    them = W if SIDE == 0 else B
-    mv, cp = gen(us, them, K, SIDE)
-    if len(mv) == 1:
-        return "".join(SQN[x] for x in path_of(mv[0] & 31, (mv[0] >> 5) & 31, cp[0]))
-    pieces = B.bit_count() + W.bit_count()
-    BUDGET = 6000 if pieces > 19 else 7500 if pieces > 13 else 11000 if pieces > 8 else 17000 if pieces > 4 else 24000
-    root = [(m, c, 0) for m, c in zip(mv, cp)]
-    best = root[0]
-    NODES = 0
-    ABORT = False
-    d = 1
-    while d <= 64:
-        alpha = -MATE - 1
-        scored = []
-        for m, c, _ in root:
-            make(m, c)
-            s = -neg(d - 1, -MATE - 1, -alpha, 1)
-            unmake()
-            if ABORT:
-                break
-            scored.append((m, c, s))
-            if s > alpha:
-                alpha = s
-        if ABORT:
-            break
-        scored.sort(key=lambda x: -x[2])
-        root = scored
-        best = scored[0]
-        if best[2] >= MATE - 128:
-            break
-        d += 1
-    return "".join(SQN[x] for x in path_of(best[0] & 31, (best[0] >> 5) & 31, best[1]))
-
-
-def main():
-    u = urlparse(os.environ["MAKEFUN_ENV_URL"])
-    conn = [None]
-
-    def post(path, body):
-        for try_ in range(2):
-            try:
-                if conn[0] is None:
-                    conn[0] = HTTPConnection(u.hostname, u.port, timeout=30)
-                conn[0].request("POST", path, json.dumps(body), {"content-type": "application/json"})
-                return json.loads(conn[0].getresponse().read())
-            except Exception:
-                conn[0] = None
-                if try_:
-                    raise
-
-    while True:
-        g = post("/game", {})
-        if g.get("status") == "done":
-            break
-        while g.get("status") == "your_move":
-            mv = choose(g["position"], g.get("plies", len(g.get("moves", []))))
-            legal = g["legal_moves"]
-            if mv not in legal:
-                mv = next((x for x in legal if x[:2] == mv[:2] and x[-2:] == mv[-2:]), legal[0])
-            g = post("/move", {"game": g["game"], "move": mv})
-
-
-if __name__ == "__main__":
-    main()
+#coding:l1
+import lzma;exec(lzma.decompress('\0@\0\00\0\0\0\0\0\0\0ˆH\0œ^İ%âˆ1!Oš&ît¯¡ÚéüY‘\\P}èEO2ÊŠ3ÃëıG[ŠÍf^í°˜S›”ï±Z‚©u4£ÄĞ,ìc®X¼´¼ô”´Zü.·¦.ß2ùÿèÃÓ²~:”®­ß“‹èCY£ª-·Aõ´ööNÅ¿/êÙ³Kq½¿(1øÓésS=6ÔÇëBõP­Kš¾AC´Ó»êÔÏ´@Â\0èrî¦û¹9ÓÊ_7ÃÛ¼ìjì~â¶S©Û¡v÷çNûk°_İ©oãNYA²)x¼EñzCuò¿H6.?q‹t1Cy&D‹w,ûCì/Áœ¶>Ÿ>ì—€‡³ûÏÂŠ\0æ™v;(Dˆc½\'Õø™èë8sßpéf³”W10È¨zRZEÍgS”\\Ó:émy#ïßŒyêêmÍÀû"™V™z Ä¤Å…#0F\rÚ1o7({ïÄ\0ò‹Uuı¤Ë.«(%NGT\rA—@ÛAšÃ\r{Ï¹†³ÜˆüÒcZér®Ó{\0¬PÑúÃv¯¿ j¤˜œ[ÕÈÌ­œfÆCÖF¸„\r± !¤ ü¡¤˜oÉ@ÇÛ	í\\\0eTxNyàu*NÉ¹ü?÷7ËÕÜ­ò²u“Õ.C\régr\rNà"SĞ‘ÑzDcSl¢y\\CÔl¨zÀƒ‘—vZíw2ß!åğÉI°ÜÆà…ÑJé–Ñ×BÄğİv<@ft„1VåÃÃ¯4İ"·„Ó…˜‚ğèöa[Tô7ÿ\ro¦©³}]Øî$Ó¡ªÔÓ;®)²MHöIBÈÂ¬MÔå]³ù#aÖÑî•°hr‚‚æÏGf¼`‚0©r—·Z/à\'òÈÙÀêÕß8<yi@"ÊT}ÃÅkäW6Ú55§¸E¥<R!ì·\np‡Åìõk·ŒıWg7ó±·VÙ-Ÿ™¤|ë–Õ¤Ê«Õ¥6‘Øõé	¦yÓ¹ä—ØmÄÕˆ™ŸDõµ¬!Æl½-•­< ªf‘=°@F©Ç$…„fïi,g-òçË½*1œ-+pÊïx’]^ Á÷|“ÿèr2’[o{Ãä(,µ„ÄdZzÓÈ’­CıpÍ¸l^ÛáyéÔÕ"Ó"Øç%MiU ZivpÆ[ÁxºÎ±Oÿ¼—s\0~ĞÂT¾¯<af8C«^åÔ}hgø“®fYa0[TDe?êÜË¯]lü¢õÊ•jSßÕ“|z§	¤æÂ•”Şy2§ÏUÍ`Dp“qŞö‘¥Ë·Fíœë¢6ƒÃ¥ò]ŞöÈ$\'·­ó§åC3%4ó.e\r¾³çüTt±W-äí–Q;B9ş¢6Î…Ô:ÿ3\n•Ñk –?«Á±î\0òp5	Ô#h£\\²·á	 I;#“Y_G.áÂf-Ü†Ei”]FçBÙè.[Ü~ÒÊvÁ´ÎÉ„­<rÓ¹øIRŒĞ¤êÄöğW7sÍØräéâûZL(¶0q\nVN…2¾©£\\ÿJı‘oÁúa­ÓA§sÎÚ¬ Ú€ÜóU~÷ìÕˆÓVa³ÆòÍÖt7‚*ÍCÇW€ÀZ¢Œ±É4ıG¿ŠhGø_[çğşEÛâm‚ÎSxQè=Û—­ÿ¤`î£è €RNş·¤\0_|¨DŒİ^ÜòèhùÇ~Ae†dŸ£œàF=jRtÆ)LlŞÖ]ñùÙÁÑ\\t]ØTàÓñ.$-9E„«\nÈÂÏ0h‡(`Q75¶©÷CUß<x†\rw™-™wD«3\'K(2ÀåÅd®OÂı¼NL·sğ\\ÔVÃ4Û¬r-E`:É­O+)jÃê»öC	îóSk),ãT½XÀ«š™%MO=”¿hêŞŠS“`]¥•d[#Ec—-‚Zn÷åŠœÀ+,“TÛÕ¶}c\ršÔL¤Íœ‚­èKVIÒ‚Òºšh¿`aË²vp˜ZçT\r…¢ëR\'hù÷ô·Ø(¬Ş [•7Æ—0Kê¤+•}£EO 8äıYC‰Æ!§üc(÷µNvqoÄQ «ÎğeğãP&q£»ë|TDn-šB³ßø?ã»–ddß¹)8…7ÊFŒ\')&‰ÅX(¬	s¥óp‡"N%•ÃTx÷BÂ@ê„Ïûõ!`×¬\0Ok#„<Eƒjş•µDòT:x—üˆ~&àH”êSÂËŞ‡#ÏWhÖt²ß´3[†5VuS9éôV¹²ûë.;)ÄQ‚Œş&ê\0bx8ªhçµŞÁ®î„İˆ\'Å*Ö\n\\jUìCË.€õşŠ—Eå=ip÷d…„iŞû""í\nİ€3Ï5cTn\r¤3·}™‰[•äD–ÎÆxÊm‹Éz^ŸÓxN#¶ÏËòïë,`kn æØá] FJdø—xg+j†Ã¤Ô‹Ñ˜ÍşÓàŒúDİ{Nœ:â@‰¹Ãae\'D$¾Ÿ	„{Y‚Š¢_,bàõ4\nqäÓkC$ø@:—Fñ†<¸’w.e|Q­lÚ9‘ÙL^r!A	£«,7iwµI„ö,ã‰e¶ø—¶Ù\'Uâ3¾wBn%bYq²Ÿ‰W©­Gµ.®^V*cSËĞÆè¤Õ\rÖ‚‡aĞÅ%µ0¬“±äBÚÛŒ/eæ!õŞt=~ô¨4»”<§\nöÓ¢Éo—ÚŠ€öQïÄáÛàM¦ú§&2.ğeqRöòJd‚÷É#:há5ˆ0uäh¦‹¢üEí–ä¹ Hºh²ïm‡ëµNİğ$!©üB†ÃĞıÏˆyşóÈ‡H`à’<î?Cˆï5Õ!Ùöï;+\rÄvª\nê°”iäsÛMâ”’R¤>®´u(úXÊ¤yIhh—_»˜¤Y4#Š4ÙS±:°e`P~dûD–§ØWÏ¸ä8Ég…Ñ¼­‹µmĞ:}ÅºnĞ<K1¼TÄcŠ‹ç»]“‡ŞNºâÉzB-İƒy}ŞÇ—KyæÈ¢¦JgƒqM~æÂ¤Dãƒ*Hnıçõ,KÁØ”KoºŠCÌép)*Õ[\\\0Ko&°1Ä qËÖ‰5Xµ½/¿~¹©¿Ú€kñì‚Hàeß Ä/ø.ú2´³#(ò¯äóF½ò9‘şÁŞ\n§ñHâñ\0ïÜŸïCE´¥Ä@Áùi=g`÷?vË?g\\ZgnÍb×9{ü^é`\0›nÂ„)^Rb,+ÄaCm *¿ °+Ò*Ü#_LI6÷É%ÀéŸöÅÏ \'GDğäØ\\Ş1_.%ä“EÌ(X„á°B…@"éÛò£.ÏN(ù­Æ/iEH$>(6¤…´àåÇß=k¨?9&M‡\\Òêt´Ó»—ÉûÈW?dÑÃ¾Ğiß“Æ$	5ò “çê¤\\.ßÑ%fmNÏæ&•Œ`,»ˆÙ^=ÖfUZØÑG0½‘Œpá êˆtk’m\\—¢ù	ÿ&?òBjX¿Åá£ß\0,Z=Àl¦O¢u/“´`ğÅgZìß.ÀP¦¶bp‡tm`á"a“ @ı{±˜…`âš9Äˆ¤Î„®5‰¬†t/RØsêÙu\r\\Z˜ÁÌÿdAÔ»?UWÁèèÓÔ6oLİQ¯™Í!dFw5‚[9†k[;Şa~Óär?3áÇ„mU3NbEğÀ?¢Áû°&ëMƒHì%ÌÄ?mº¥ÛN¿©‘\n;	ï„ ÿ“]–¾/é"­éGJÈ¢\rÔÀ·ô¥q}LR ìG‰…Ş€­ÊùâUó\0XïúrgmWeL…ju‚ ì/vˆ˜íxöu¨•¼õ%²ëçJıÉ§^€ßù\n¥½üc\'…z¸3v„àbP…ÖÙÒ…áÇ??ü™fyu!x¥£*sTÍf»ùÂãÃNˆA ûtª;cC¤;^i!Ÿïgœ“zæ ˜MÆLÙBšÇnkQæläS)Ÿ{ä	à—òš€wß¢´Ş2KùDÄÙPÑ]Á®”Ş|üµ†€ğtu°°3vğzCl…${;?ÉÚ»}B£é¦f_[w)¡U}#y“YpS"ÎòrÀg#øÉÙ{y•®ìøÕş¡[ñ»&¯½äg­7+¤‰CœzEê¡®İÑÓIRèÄÄÁùìpAëµ¡/È^j0ábëtøÚUhày­ÏhÃ	÷‚=¦B××¢okÒÌ©yü¸–DÏ^ŞdéGè°ÆÈI£¸*c8Y\nòOçÚÏlÊÿmé­÷Û§@*µÈË(ÒÄÀ”TEtx š’¿["úØ/3YÏ…µŠ]şİq­É±‹Š\\I"ƒ§+¦v«$5œNçİYA÷eÇR‹¬YïWŒeäQ”û-%O$„“(+Pİ‡¬C×¿|/({™fäA˜%u*ç‚‚m{õ7†XbüÖ¡‡6³Å4×ßúíÙybqİ¡öáø€FHÿO3\n1\n…ìVˆ‰¢\0É²øQÀ;±¸ÛÀ“Îyi¾eBArÄF4ˆ 2D’”İ%ï³K«.Ş2Jf ÜcFÓ¤|Àz)vñgÖ¥ò-äY¥Üi7lî?…}Z†{ıÓ¸+„ç±‰:Ù	c\n%\0s&i.ú7ÇÙæÊ¤¶jZ"ò?D0)Òœ@mL%-èôß,\'Œİşá¾lòæ3‚K;Æ¥™‘\\é9Ãô±5/ñhåx3ÌL;zÕ0ƒA²F4äác1jÂ¨+‰˜(ö]~ŞÈ2dnSNQÇœ1=tZ@–¢šw™Îr‘$P¸RĞÛFÀ\'‰:|³ôôè±°3Q;›Ppšá ëËIcês½ôY`äëÁ÷éâÌäáÎ.ÓR³L¸mn¹ÁºU7p˜á«2ÖËJÀ/\\¹+]ÜßÓøg@é¯‡ğû1`$\rÂK²ÄT\0k‡KºWf\\ôÅQSÅ×ªn\0tY'.encode('l1')))
